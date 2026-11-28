@@ -100,6 +100,7 @@ static volatile int s_flip_lock;
  * clear+few-draws frame as a visible flicker). */
 static volatile u32 s_flip_request_count = 0;
 
+u32 cellGcm_vblank_count(void);   /* hackversus: for HV_AUDIO_FRAMELOCK (cellAudio.c) */
 u32 cellGcm_flip_request_count(void)
 {
     return s_flip_request_count;
@@ -962,6 +963,7 @@ void ppu_gcm_pump(void)
 /* Back-compat: the old direct entry points now just mark a tick pending (so any
  * caller other than the ticker still works) -- delivery stays on the main thread. */
 void cellGcmTickVBlank(void) { s_vblank_count++; GCM_PENDING_SET(1); }
+u32 cellGcm_vblank_count(void) { return s_vblank_count; }
 /* Only deliver a flip completion when a flip is actually outstanding.
  *
  * Ticking unconditionally at 60 Hz fires the guest's flip handler even when

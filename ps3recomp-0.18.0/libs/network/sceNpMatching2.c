@@ -445,24 +445,28 @@ static void rb_userinfo(rb_t* r, u32 at, const char* online_id)
     rb_ptr(r, at + 40, url);
 }
 
-/* SceNpMatching2RoomMemberDataInternal                                     88 bytes
- *   0 next | 4 userInfo (44) | 48 joinDate u64 | 56 memberId u16 | 60 flagAttr
- *   64 teamId | 68 roomGroup | 72 natType | 76 binAttrInternal | 80 num
+/* SceNpMatching2RoomMemberDataInternal                                     80 bytes
+ *   0 next | 4 userInfo (44) | 48 joinDate u64 | 56 memberId u16 | 58 teamId u8 | 60 roomGroup*
+ *   64 natType | 68 flagAttr | 72 binAttrInternal | 76 num
  * Checked against Simpsons Arcade, which reads the NP ID at +4 and the member
  * id at +56 to assign its transport channels. With joinDate ahead of
  * userInfo (an earlier guess) it read the top of a pointer as the member id,
  * matched no peer, and never sent a packet. */
+/* hackversus: the SDK order after memberId is teamId (u8) | pad | roomGroup* (60) | natType (64) | pad[3] |
+ * flagAttr (68) | binAttrInternal* (72) | num (76), 80 bytes. .hack//Versus reads the owner bit
+ * (0x80000000) at +68; with flagAttr at +60 the joiner found no owner in the room and left it at once
+ * ("Lobby connection failed"). Simpsons only reads +4 and +56, which both layouts share. */
 static u32 rb_member(rb_t* r, const m2_room* room, const m2_member* m)
 {
-    u32 o = rb_alloc(r, 88, 8);
+    u32 o = rb_alloc(r, 80, 8);
     rb_userinfo(r, o + 4, m->online_id);
     rb_64(r, o + 48, m->joined);
     rb_16(r, o + 56, m->id);
-    rb_32(r, o + 60, m->id == room->owner ? MEMBER_FLAG_OWNER : 0);
-    rb_8(r, o + 72, 2);   /* NAT type 2 */
+    rb_8(r, o + 64, 2);   /* NAT type 2 */
+    rb_32(r, o + 68, m->id == room->owner ? MEMBER_FLAG_OWNER : 0);
     u32 n, arr = rb_attrs(r, &m->data, 1, &n);
-    if (n) rb_ptr(r, o + 76, arr);
-    rb_32(r, o + 80, n);
+    if (n) rb_ptr(r, o + 72, arr);
+    rb_32(r, o + 76, n);
     return o;
 }
 
@@ -491,6 +495,9 @@ static u32 rb_room_internal(rb_t* r, const m2_room* room)
     u32 n, arr = rb_attrs(r, &room->in_attrs, 1, &n);
     if (n) rb_ptr(r, o + 64, arr);
     rb_32(r, o + 68, n);
+    if (getenv("HV_NPTRACE"))
+        printf("[sceNpMatching2] room internal: room %llu, %d members (me %u owner %u), flags 0x%X, %u internal attrs\n",
+               (unsigned long long)room->id, room->n, room->me, room->owner, room->flags, n);
     return o;
 }
 
@@ -1129,6 +1136,14 @@ s32 sceNpMatching2CreateJoinRoom(u16 ctxId, u32 req, u32 opt, u32 reqId)
     attrs_read_bin(&ext, vm_read32(req + 48), vm_read32(req + 52));
     attrs_read_bin(&in, vm_read32(req + 24), vm_read32(req + 28));
     attrs_read_bin(&mine, vm_read32(req + 92), vm_read32(req + 96));
+    if (getenv("HV_NPTRACE")) {
+        printf("[sceNpMatching2] CreateJoinRoom req: max %u flags 0x%X binIn %u@%08X sIntExt %u sBinExt %u binExt %u memberBin %u@%08X team %u\n",
+               vm_read32(req + 16), vm_read32(req + 20), vm_read32(req + 28), vm_read32(req + 24), vm_read32(req + 36),
+               vm_read32(req + 44), vm_read32(req + 52), vm_read32(req + 96), vm_read32(req + 92), vm_read8(req + 100));
+        for (int i = 0; i < in.n; i++) printf("[sceNpMatching2]   in attr 0x%04X len %u\n", in.a[i].id, in.a[i].len);
+        for (int i = 0; i < ext.n; i++) printf("[sceNpMatching2]   ext attr 0x%04X kind %u len %u num %u\n", ext.a[i].id, ext.a[i].kind, ext.a[i].len, ext.a[i].num);
+        for (int i = 0; i < mine.n; i++) printf("[sceNpMatching2]   member attr 0x%04X len %u\n", mine.a[i].id, mine.a[i].len);
+    }
 
     /* max u8 | flags u32 | external blob | internal blob | member data blob */
     u8* p = body;

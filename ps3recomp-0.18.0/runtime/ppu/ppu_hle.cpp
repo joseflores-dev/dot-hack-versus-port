@@ -18,6 +18,7 @@
  */
 #define PPU_NO_INLINE_LOADS   /* declares its own out-of-line vm_read* below */
 #include <chrono>
+#include <mutex>
 #include "ppu_recomp.h"   /* ppu_context */
 #include "ps3emu/nid.h"   /* ps3_nid_table, ps3_nid_entry */
 #include "ps3emu/milestone.h" /* ps3_msf -- boot milestone log */
@@ -253,6 +254,148 @@ static void hle_top_note(uint32_t nid, const char* name, const ppu_context* ctx,
 }
 extern "C" uint32_t ppu_prof_resolve_host(void* ra);
 extern "C" void ppu_tocvalid_check(ppu_context* ctx, const char* where);
+
+/* HV_TIMELOG=1 (hackversus, online desync hunt): every import that reads a clock -- names with time / Time /
+ * Tick / VBlank / Flip -- counted per caller, the table printed to stderr every 10 s. Main thread only. */
+/* HV_CALLTRACE="<from>-<to>" (hackversus, online desync hunt): every import the main thread calls while
+ * the last fight frame sent (g_hv_netframe, set by sysNet.c) is in the range, with its caller, to stdout. */
+extern "C" { volatile uint32_t g_hv_netframe = 0; }
+
+/* hackversus, online fight start (see hv_net_start_gate): the flip on which the fight's intro object was
+ * created (0 = none since the last fight's P2P socket closed). Set from the game's code (recomp hook). */
+extern "C" { volatile uint32_t g_hv_fightobj_flip = 0; }
+extern "C" uint32_t cellGcm_flip_request_count(void);
+extern "C" int hv_p2p_dgram_open(void);   /* sysNet.c */
+extern "C" void hv_fightobj_created(void) { g_hv_fightobj_flip = cellGcm_flip_request_count() | 0x80000000u; }
+/* 1: skip the online fight's lockstep update this frame. .hack//Versus starts its UDP lockstep (frame 17..)
+ * in the same frame task as, but independently of, the creation of the fight's intro object; when the object
+ * came up in the frame the lockstep started, it missed the first step, and when it came up a frame earlier
+ * it did not. Two machines landing on different sides of that ran the intro one frame apart and the fight
+ * desynchronised ~14 s in ("Connection to opponent lost"). Holding the lockstep start until the object has
+ * existed for a whole frame puts every machine on the same side. HV_NET_START_GATE=0 turns it off. */
+extern "C" int hv_net_start_gate(void)
+{
+    static int on = -1; if (on < 0) { const char* e = getenv("HV_NET_START_GATE"); on = !(e && e[0] == '0'); }
+    if (!on || hv_p2p_dgram_open()) return 0;
+    const uint32_t now = cellGcm_flip_request_count(), f = g_hv_fightobj_flip;
+    /* The same kind of object also comes up on the screens before the fight, seconds earlier: only one
+     * created in the last 60 frames is the fight's. It must be from an earlier frame than this one. */
+    if (!f) return 1;
+    const uint32_t made = f & 0x7FFFFFFFu;
+    return !(made != now && now - made <= 60);
+}
+static void hv_calltrace(const char* name, const ppu_context* ctx)
+{
+    static int on = -1; static uint32_t lo, hi;
+    if (on < 0) { const char* e = getenv("HV_CALLTRACE"); on = 0;
+                  if (e && sscanf(e, "%u-%u", &lo, &hi) == 2) on = 1; }
+    if (!on || ctx->thread_id != 1) return;
+    const uint32_t f = g_hv_netframe;
+    if (f < lo || f > hi) return;
+    printf("[ct] f=%u %s lr=0x%08X r3=%08X r4=%08X\n", f, name ? name : "?", (uint32_t)ctx->lr,
+           (uint32_t)ctx->gpr[3], (uint32_t)ctx->gpr[4]);
+}
+
+static void hv_calltrace_ret(const ppu_context* ctx)
+{
+    static int on = -1; static uint32_t lo, hi;
+    if (on < 0) { const char* e = getenv("HV_CALLTRACE"); on = 0;
+                  if (e && sscanf(e, "%u-%u", &lo, &hi) == 2) on = 1; }
+    if (!on || ctx->thread_id != 1) return;
+    const uint32_t f = g_hv_netframe;
+    if (f < lo || f > hi) return;
+    printf("[ct]   -> %08X\n", (uint32_t)ctx->gpr[3]);
+}
+
+static void hv_timelog_note(const char* name, const ppu_context* ctx)
+{
+    hv_calltrace(name, ctx);
+    static int on = -1; if (on < 0) on = getenv("HV_TIMELOG") ? 1 : 0;
+    if (!on || !name) return;
+    if (!strstr(name, "time") && !strstr(name, "Time") && !strstr(name, "Tick") && !strstr(name, "VBlank")
+        && !strstr(name, "Flip")) return;
+    struct row { const char* name; uint32_t lr; unsigned long long tid; unsigned n; };
+    static row rows[128]; static int nrows; static std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
+    static std::mutex mu; std::lock_guard<std::mutex> g(mu);
+    int i = 0;
+    for (; i < nrows; i++) if (rows[i].name == name && rows[i].lr == (uint32_t)ctx->lr && rows[i].tid == ctx->thread_id) break;
+    if (i == nrows && nrows < 128) rows[nrows++] = { name, (uint32_t)ctx->lr, (unsigned long long)ctx->thread_id, 0 };
+    if (i < 128) rows[i].n++;
+    if (std::chrono::steady_clock::now() - t0 > std::chrono::seconds(10)) {
+        t0 = std::chrono::steady_clock::now();
+        for (int k = 0; k < nrows; k++)
+            fprintf(stderr, "[timelog] %-36s lr=0x%08X tid=%llu n=%u\n", rows[k].name, rows[k].lr, rows[k].tid, rows[k].n);
+        fprintf(stderr, "[timelog] --\n");
+    }
+}
+
+/* HV_VTIME="<lr hex>:<us>,..." (hackversus, online): sys_time_get_system_time called from one of these
+ * return addresses gets a virtual clock that advances exactly <us> per call (one call per game frame),
+ * starting from the real answer to its first call. Two machines then measure the same frame times. */
+static int s_vt_n = -1;
+static struct { uint32_t lr; uint64_t step, now; } s_vt[8];
+static int hv_vtime(const char* name, ppu_context* ctx)   /* 1: answered; 2+i: let the real one run, then hv_vtime_start */
+{
+    if (s_vt_n < 0) {
+        s_vt_n = 0;
+        const char* e = getenv("HV_VTIME");
+        while (e && *e && s_vt_n < 8) {
+            char* end; s_vt[s_vt_n].lr = (uint32_t)strtoul(e, &end, 16);
+            if (*end != ':') break;
+            s_vt[s_vt_n].step = strtoull(end + 1, &end, 10); s_vt[s_vt_n].now = 0; s_vt_n++;
+            e = (*end == ',') ? end + 1 : end;
+        }
+        if (s_vt_n) fprintf(stderr, "[hv] virtual frame clock at %d call sites\n", s_vt_n);
+    }
+    if (!s_vt_n || strcmp(name, "sys_time_get_system_time") != 0) return 0;
+    for (int i = 0; i < s_vt_n; i++)
+        if (s_vt[i].lr == (uint32_t)ctx->lr) {
+            if (!s_vt[i].now) return 2 + i;
+            s_vt[i].now += s_vt[i].step;
+            ctx->gpr[3] = s_vt[i].now;
+            return 1;
+        }
+    return 0;
+}
+static void hv_vtime_start(int k, const ppu_context* ctx) { if (k >= 2) s_vt[k - 2].now = ctx->gpr[3]; }
+
+/* HV_VTIME_MAIN=1 (hackversus, online): sys_time_get_system_time on the game's main thread (tid 1) reads a
+ * frame clock -- the real time of its first call, plus 33367 us per flip the game has asked for, plus 1 us
+ * per call since the last one -- so two machines see the same times on the same frames. The fight intro
+ * moves on after a fixed time read from this clock; on real time it moved on a frame earlier or later on
+ * each machine and the fight desynchronised. A main thread that goes 100 ms without a flip (loading) gets
+ * real time added from then on, so a wait for time to pass cannot hang. */
+extern "C" uint32_t cellGcm_flip_request_count(void);
+static struct { int on, started; uint64_t base, extra, last_real, last; uint32_t flip0, last_flip, calls; } s_vm = { -1 };
+static int hv_vtime_main(const char* name, ppu_context* ctx)   /* 1: answered; 2: real handler, then hv_vtime_main_start */
+{
+    /* "1": the main thread only; "all": every guest thread (the sound engine times voices on its own thread) */
+    if (s_vm.on < 0) { const char* e = getenv("HV_VTIME_MAIN"); s_vm.on = !e ? 0 : e[0] == '1' ? 1 : !strcmp(e, "all") ? 2 : 0; }
+    if (!s_vm.on || (s_vm.on == 1 && ctx->thread_id != 1) || strcmp(name, "sys_time_get_system_time") != 0) return 0;
+    static std::mutex mu; std::lock_guard<std::mutex> g(mu);
+    if (!s_vm.started) return 2;
+    const uint32_t flips = cellGcm_flip_request_count();
+    const uint64_t real = (uint64_t)std::chrono::duration_cast<std::chrono::microseconds>(
+                              std::chrono::steady_clock::now().time_since_epoch()).count();
+    if (flips != s_vm.last_flip) { s_vm.last_flip = flips; s_vm.calls = 0; s_vm.last_real = real; }
+    else if (real - s_vm.last_real > 100000) { s_vm.extra += real - s_vm.last_real - 100000; s_vm.last_real = real - 100000; }
+    uint64_t vt = s_vm.base + (uint64_t)(flips - s_vm.flip0) * 33367u + s_vm.extra + ++s_vm.calls;
+    if (vt <= s_vm.last) vt = s_vm.last + 1;   /* never backwards */
+    s_vm.last = vt;
+    ctx->gpr[3] = vt;
+    return 1;
+}
+static void hv_vtime_main_start(const ppu_context* ctx)
+{
+    if (s_vm.started) return;   /* another thread got there first */
+    s_vm.base = s_vm.last = ctx->gpr[3];
+    s_vm.flip0 = s_vm.last_flip = cellGcm_flip_request_count();
+    s_vm.last_real = (uint64_t)std::chrono::duration_cast<std::chrono::microseconds>(
+                         std::chrono::steady_clock::now().time_since_epoch()).count();
+    s_vm.started = 1;
+    fprintf(stderr, "[hv] main thread on the frame clock (HV_VTIME_MAIN)%c", 10);
+}
+
 extern "C" void ps3_hle_call(uint32_t nid, ppu_context* ctx)
 {
     ppu_tocvalid_check(ctx, "hle");
@@ -709,6 +852,11 @@ extern "C" void ps3_hle_call(uint32_t nid, ppu_context* ctx)
 
     for (uint32_t i = 0; i < g_ctx_count; i++)
         if (g_ctx[i].nid == nid) {
+            hv_timelog_note(g_ctx[i].name, ctx);
+            const int vm = hv_vtime_main(g_ctx[i].name, ctx);
+            if (vm == 1) { hv_calltrace_ret(ctx); return; }
+            const int vt = hv_vtime(g_ctx[i].name, ctx);
+            if (vt == 1) return;
             ps3_msf("hle:%s", g_ctx[i].name);
             /* Record the name here too. This loop dispatches every
              * ps3_hle_register_ctx handler -- which is the whole sysPrxForUser
@@ -724,6 +872,9 @@ extern "C" void ps3_hle_call(uint32_t nid, ppu_context* ctx)
             { unsigned t = (unsigned)ctx->thread_id;
               if (t < PS3_HLE_INFLIGHT_MAX) g_hle_inflight[t] = g_ctx[i].name; }
             g_ctx[i].fn(ctx);
+            if (vt >= 2) hv_vtime_start(vt, ctx);
+            if (vm == 2) hv_vtime_main_start(ctx);
+            hv_calltrace_ret(ctx);
             { unsigned t = (unsigned)ctx->thread_id;
               if (t < PS3_HLE_INFLIGHT_MAX) g_hle_inflight[t] = nullptr; }
             return;
@@ -813,10 +964,26 @@ extern "C" void ps3_hle_call(uint32_t nid, ppu_context* ctx)
                     (uint32_t)ctx->gpr[3],(uint32_t)ctx->gpr[4],(uint32_t)ctx->gpr[5],
                     (uint32_t)ctx->gpr[6],(uint32_t)ctx->gpr[7],(uint32_t)ctx->gpr[8]);
     }
+    hv_timelog_note(e->name, ctx);
     hle_generic fn = (hle_generic)e->handler;
+    const uint64_t saved_r3 = ctx->gpr[3], saved_r4 = ctx->gpr[4], saved_r5 = ctx->gpr[5], saved_r6 = ctx->gpr[6];
     uint64_t r = fn(ctx->gpr[3], ctx->gpr[4], ctx->gpr[5], ctx->gpr[6],
                     ctx->gpr[7], ctx->gpr[8], ctx->gpr[9], ctx->gpr[10]);
     ctx->gpr[3] = r;   /* PPC return value */
+    hv_calltrace_ret(ctx);
+    /* HV_NPTRACE=1: every NP / sys_net / cellNetCtl import with its caller, arguments and result (online work). */
+    { static int _np = -1; if (_np < 0) _np = getenv("HV_NPTRACE") ? 1 : 0;
+      if (_np && e->name && (!strncmp(e->name, "sceNp", 5) || !strncmp(e->name, "sys_net", 7) || !strncmp(e->name, "cellNetCtl", 10)
+                             || !strncmp(e->name, "cellSysutilAvc", 14)))
+      { const unsigned long long ms = (unsigned long long)std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count();
+          fprintf(stderr, "[nptrace] %llu.%03llu %s lr=0x%08X r3..r6=%08X %08X %08X %08X -> %08X\n", ms / 1000 % 100000, ms % 1000,
+                  e->name, (uint32_t)ctx->lr,
+                  (uint32_t)saved_r3, (uint32_t)saved_r4, (uint32_t)saved_r5, (uint32_t)saved_r6, (uint32_t)r);
+          if (!strcmp(e->name, "sceNpMatching2LeaveRoom") || !strcmp(e->name, "cellSysutilAvc2LeaveChatRequest")) {
+              extern void ppu_dump_guest_stack(ppu_context*, const char*);
+              ppu_dump_guest_stack(ctx, e->name);
+          } } }
     /* PS3_HLE_PTRCHECK: the guest stores HLE return values as guest pointers, so
      * an HLE returning a value outside guest RAM (>= 0x10000000) that is not a
      * CELL_ERROR code (0x8001xxxx / 0x8002xxxx) is leaking a truncated HOST

@@ -5,6 +5,7 @@ usan los mods de personajes (hackversus/stubs.cpp). Idempotente: lo corren build
   hv_weapon_hook    al dibujar el selector de arma de PC Costume Settings (func_0028F8E8)
   hv_weapon_numbers antes de dibujar su contador "NN/NN" (armas extra de los mods)
   hv_weapon_available al empezar func_0024914C (¿el arma n está en la lista del selector?)
+  hv_fightobj_created / hv_net_start_gate  arranque de la pelea online en sincronía (ppu_hle.cpp)
 uso: python tools/apply_recomp_hooks.py [carpeta recomp]"""
 import os
 import sys
@@ -33,6 +34,16 @@ HOOKS = [
      b'extern "C" int hv_weapon_available(uint32_t setting, int n, uint32_t caller);   /* port: weapon selector list */\n',
      b'void func_0024914C(ppu_context* __restrict ctx) {\n    PPU_MM_SNAP\n',
      b'        { const int o = hv_weapon_available((uint32_t)ctx->gpr[3], (int)(int32_t)ctx->gpr[4], (uint32_t)ctx->lr); if (o >= 0) { ctx->gpr[3] = (uint64_t)o; return; } }  /* port: weapon selector (hackversus/stubs.cpp) */\n'),
+    # Online fight start (ppu_hle.cpp, hv_net_start_gate): the fight's intro object (func_0029D3CC with r4 = 0
+    # creates it) and the online lockstep update (func_0019C930, held until that object has existed a frame).
+    ('ppu_recomp_021.cpp',
+     b'extern "C" void hv_fightobj_created(void);   /* port: online fight start (ppu_hle.cpp) */\n',
+     b'void func_0029D3CC(ppu_context* __restrict ctx) {\n    PPU_MM_SNAP\n',
+     b'    if ((int32_t)ctx->gpr[4] == 0) hv_fightobj_created();   /* port: online fight start (ppu_hle.cpp) */\n'),
+    ('ppu_recomp_012.cpp',
+     b'extern "C" int hv_net_start_gate(void);   /* port: online fight start (ppu_hle.cpp) */\n',
+     b'void func_0019C930(ppu_context* __restrict ctx) {\n    PPU_MM_SNAP\n',
+     b'    if (hv_net_start_gate()) return;   /* port: online fight start (ppu_hle.cpp) */\n'),
 ]
 
 for name, decl, anchor, call in HOOKS:

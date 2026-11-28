@@ -22,6 +22,7 @@
 #include <math.h>
 #include "ps3emu/log_first.h"
 #include "ps3emu/thread_name.h"
+u32 cellGcm_vblank_count(void);   /* libs/video/cellGcmSys.c (HV_AUDIO_FRAMELOCK) */
 
 /* Event-queue push/lookup (runtime/syscalls/sys_event.c). Forward-declared
  * rather than including sys_event.h to avoid pulling PPU context/syscall
@@ -612,6 +613,18 @@ static unsigned __stdcall audio_mix_thread_func(void* arg)
     LARGE_INTEGER qf, q0; QueryPerformanceFrequency(&qf); QueryPerformanceCounter(&q0);
     unsigned long long blocks = 0;
     while (s_mix_thread_running) {
+        /* HV_AUDIO_FRAMELOCK=1: blocks follow the vblank count (see the POSIX loop below). */
+        { static int fl = -1; static u32 v0; static uint64_t mixed;
+          if (fl < 0) { const char* e = getenv("HV_AUDIO_FRAMELOCK"); fl = e && e[0] == '1'; v0 = cellGcm_vblank_count(); }
+          if (fl) {
+              const uint64_t due = (uint64_t)(u32)(cellGcm_vblank_count() - v0) * 8008u / 2560u;
+              if (mixed >= due) { Sleep(0); SwitchToThread(); continue; }
+              mixed++;
+              audio_mix_one_block();
+              audio_backend_submit(s_mix_buffer, CELL_AUDIO_BLOCK_SAMPLES);
+              audio_notify_event_queues();
+              continue;
+          } }
         const int room = audio_backend_room();
         if (room >= 0 && room < CELL_AUDIO_BLOCK_SAMPLES) { audio_backend_wait(); continue; }
 #if AUDIO_BACKEND_WASAPI
@@ -723,6 +736,21 @@ static void* audio_mix_thread_func(void* arg)
          * than four are queued, else 2 ms), for comparison. */
         static int legacy = -1;
         if (legacy < 0) legacy = getenv("HV_AUDIO_LEGACY_PACE") != NULL;
+        /* HV_AUDIO_FRAMELOCK=1 (hackversus, online): blocks follow the vblank count, 800.8 samples a beat,
+         * not the device. The title's sound driver tells the game when a voice has finished -- the round
+         * announcer moves the fight intro on -- and two machines must see that at the same frame. With
+         * HV_VBLANK_LOCK the beats are two per game frame on both. */
+        { static int fl = -1; static u32 v0; static uint64_t mixed;
+          if (fl < 0) { const char* e = getenv("HV_AUDIO_FRAMELOCK"); fl = e && e[0] == '1'; v0 = cellGcm_vblank_count(); }
+          if (fl) {
+              const uint64_t due = (uint64_t)(u32)(cellGcm_vblank_count() - v0) * 8008u / 2560u;
+              if (mixed >= due) { usleep(300); continue; }
+              mixed++;
+              audio_mix_one_block();
+              audio_backend_submit(s_mix_buffer, CELL_AUDIO_BLOCK_SAMPLES);
+              audio_notify_event_queues();
+              continue;
+          } }
         if (!legacy && audio_backend_room() == 0) { usleep(1000); continue; }
         /* As on Windows: at least ~0.9 of a block period since the previous block while the device queue holds two
          * or more. .hack//Versus's sound drivers write the block at the published read index when the notify for

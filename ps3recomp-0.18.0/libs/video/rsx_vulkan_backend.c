@@ -2300,9 +2300,12 @@ static void vk_window_open(const char* title)
     }
     Uint32 flags = SDL_WINDOW_VULKAN | SDL_WINDOW_SHOWN;
     if (vk_env_on("PS3RECOMP_VK_FULLSCREEN")) flags |= SDL_WINDOW_FULLSCREEN_DESKTOP;
-    s_vk.window = SDL_CreateWindow(title && title[0] ? title : "ps3recomp",
-                                   SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
-                                   (int)s_vk.width, (int)s_vk.height, flags);
+    /* HV_WIN_RECT="x,y,w,h" (hackversus): a window at that place and size, e.g. two copies side by side for
+     * the online tests (with PS3RECOMP_VK_FULLSCREEN=0). */
+    int wx = SDL_WINDOWPOS_CENTERED, wy = SDL_WINDOWPOS_CENTERED, ww = (int)s_vk.width, wh = (int)s_vk.height;
+    { const char* r = getenv("HV_WIN_RECT"); int a, b, c, d;
+      if (r && sscanf(r, "%d,%d,%d,%d", &a, &b, &c, &d) == 4 && c > 0 && d > 0) { wx = a; wy = b; ww = c; wh = d; } }
+    s_vk.window = SDL_CreateWindow(title && title[0] ? title : "ps3recomp", wx, wy, ww, wh, flags);
     s_vk.windowed = 1;          /* so vk_window_drop also shuts SDL video down */
     if (s_vk.window && (flags & SDL_WINDOW_FULLSCREEN_DESKTOP)) SDL_ShowCursor(SDL_DISABLE);
     if (!s_vk.window) {

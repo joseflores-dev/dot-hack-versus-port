@@ -83,6 +83,7 @@ typedef struct {
     int           stream;   /* SOCK_STREAM or SOCK_STREAM_P2P */
     uint16_t      vport;    /* the P2P vport it was bound to */
     int           listening;
+    int           parked;   /* hackversus: holds the parked P2P datagram port (p2p_park_open) */
 } net_socket_slot;
 
 static net_socket_slot s_sockets[SYS_NET_MAX_SOCKETS];
@@ -167,6 +168,57 @@ static void net_startup(void)
     s_net_initialized = 1;
 }
 
+/* hackversus: the P2P datagram port is open from the moment the network comes
+ * up, as the console's is (signaling owns it), not only once the title binds
+ * its DGRAM_P2P socket. .hack//Versus's host starts sending a fight's inputs
+ * as soon as its own socket is up; the guest's socket came up ~100 ms later,
+ * the first frames went to a closed port, and the two machines started the
+ * round 6 frames apart -- a desync the title calls "Connection to opponent
+ * lost" ~14 s in. Now the port is "parked" here: the title's bind adopts it
+ * with whatever has queued, and its close parks it again (emptied). */
+static host_socket_t s_p2p_park = HOST_INVALID_SOCKET;
+
+static void udp_no_connreset(host_socket_t fd)
+{
+#ifdef _WIN32
+    /* An ICMP "port unreachable" for an earlier datagram must not fail the next
+     * recvfrom with WSAECONNRESET (a Windows-only behaviour). */
+    BOOL off = FALSE; DWORD got = 0;
+    WSAIoctl(fd, (DWORD)0x9800000Cu /* SIO_UDP_CONNRESET */, &off, sizeof(off), NULL, 0, &got, NULL, NULL);
+#else
+    (void)fd;
+#endif
+}
+
+static void p2p_park_open(void)
+{
+    if (s_p2p_park != HOST_INVALID_SOCKET || !np_psnr_enabled()) return;
+    host_socket_t fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd == HOST_INVALID_SOCKET) return;
+    struct sockaddr_in a;
+    memset(&a, 0, sizeof(a));
+    a.sin_family = AF_INET;
+    a.sin_port = htons(np_psnr_p2p_port());
+    a.sin_addr.s_addr = htonl(INADDR_ANY);
+    if (bind(fd, (struct sockaddr*)&a, sizeof(a)) == HOST_SOCKET_ERROR) { host_closesocket(fd); return; }
+    udp_no_connreset(fd);
+    s_p2p_park = fd;
+    printf("[sys_net] P2P datagram port %u open (parked until the title binds it)\n", np_psnr_p2p_port());
+}
+
+static void p2p_park_return(host_socket_t fd)
+{
+    /* Drop what this session left queued, then keep the port open for the next. */
+    char buf[2048];
+    for (;;) {
+        host_pollfd p = { 0 };
+        p.fd = fd; p.events = POLLIN;
+        if (host_poll(&p, 1, 0) <= 0 || !(p.revents & POLLIN)) break;
+        if (recv(fd, buf, sizeof(buf), 0) == HOST_SOCKET_ERROR) break;
+    }
+    s_p2p_park = fd;
+}
+
 /* fd 0 is never handed out: titles use 0 as "no socket" in their own tables. */
 static int alloc_slot(host_socket_t fd)
 {
@@ -179,6 +231,7 @@ static int alloc_slot(host_socket_t fd)
             s_sockets[i].stream = 0;
             s_sockets[i].vport = 0;
             s_sockets[i].listening = 0;
+            s_sockets[i].parked = 0;
             return i;
         }
     return -1;
@@ -262,6 +315,7 @@ int32_t sys_net_initialize_network_ex(void* param)
 {
     (void)param;
     net_startup();
+    p2p_park_open();
     return CELL_OK;
 }
 
@@ -358,6 +412,9 @@ static int relayed_pending(int32_t s)
  * it (np_psnr.h), so they leave through the same router mapping as the
  * title's own traffic. ponytail: the first one bound; titles have one. */
 static int s_p2p_dgram = -1;
+/* hackversus: the title's P2P datagram socket is up (its online fight's lockstep has started). */
+int hv_p2p_dgram_open(void) { return s_p2p_dgram >= 0; }
+
 
 static int p2p_send(const void* buf, uint32_t len, const uint8_t ip[4], uint16_t port)
 {
@@ -377,6 +434,12 @@ int32_t sys_net_bnet_close(int32_t s)
     if (s == s_p2p_dgram) {
         s_p2p_dgram = -1;
         np_psnr_set_p2p_sender(NULL);
+        { extern volatile uint32_t g_hv_fightobj_flip; g_hv_fightobj_flip = 0; }   /* hackversus: next fight starts over */
+        if (s_sockets[s].parked && s_p2p_park == HOST_INVALID_SOCKET) {   /* back to the parking spot */
+            p2p_park_return(s_sockets[s].host_fd);
+            s_sockets[s].in_use = 0;
+            return 0;
+        }
     }
     host_closesocket(s_sockets[s].host_fd);
     s_sockets[s].in_use = 0;
@@ -413,6 +476,19 @@ int32_t sys_net_bnet_bind(int32_t s, const sys_net_sockaddr* addr, uint32_t addr
             setsockopt(s_sockets[s].host_fd, SOL_SOCKET, SO_REUSEPORT, (const char*)&on, sizeof(on));
 #endif
         }
+    }
+    /* The title's DGRAM_P2P socket takes over the parked port (see p2p_park_open). */
+    if (s_sockets[s].p2p && !s_sockets[s].stream && s_p2p_dgram < 0 && s_p2p_park != HOST_INVALID_SOCKET) {
+        host_closesocket(s_sockets[s].host_fd);
+        s_sockets[s].host_fd = s_p2p_park;
+        s_sockets[s].parked = 1;
+        /* Options the title set before bind went to the socket just closed: SO_NBIO is the one that matters. */
+        set_nonblocking(s_p2p_park, s_sockets[s].nonblocking);
+        s_p2p_park = HOST_INVALID_SOCKET;
+        printf("[sys_net] bind(%d, 0.0.0.0:%u, p2p) -> the parked P2P port\n", s, np_psnr_p2p_port());
+        s_p2p_dgram = s;
+        np_psnr_set_p2p_sender(p2p_send);
+        return 0;
     }
     if (bind(s_sockets[s].host_fd, (struct sockaddr*)&a, sizeof(a)) == HOST_SOCKET_ERROR) {
         /* Last resort for a P2P stream socket that still can't share the
@@ -571,8 +647,18 @@ static int host_recv_flags(int32_t flags)
 static int net_trace(void)
 {
     static int t = -1;
-    if (t < 0) t = getenv("PS3_NET_TRACE") ? 1 : 0;
+    if (t < 0) { const char* e = getenv("PS3_NET_TRACE"); t = e ? (atoi(e) > 1 ? 2 : 1) : 0; }
     return t;
+}
+
+/* PS3_NET_TRACE=2 (hackversus): also the bytes of each packet, up to 128. */
+static void trace_hex(const void* buf, int n)
+{
+    if (net_trace() < 2 || n <= 0) return;
+    const unsigned char* b = (const unsigned char*)buf;
+    char line[3 * 128 + 8]; int k = 0;
+    for (int i = 0; i < n && i < 128; i++) k += snprintf(line + k, sizeof line - k, "%02X%s", b[i], (i & 3) == 3 ? " " : "");
+    printf("    %s\n", line);
 }
 
 static void trace(const char* op, int32_t s, int n, const struct sockaddr_in* a)
@@ -598,7 +684,8 @@ static void trace(const char* op, int32_t s, int n, const struct sockaddr_in* a)
     hh = (unsigned)tm.tm_hour; mm = (unsigned)tm.tm_min; ss = (unsigned)tm.tm_sec;
     ms = (unsigned)(tv.tv_usec / 1000);
 #endif
-    printf("[sys_net %02u:%02u:%02u.%03u] %s(%d) %s:%u -> %d (host error %d)\n", hh, mm, ss, ms,
+    extern uint32_t cellGcm_flip_request_count(void);
+    printf("[sys_net %02u:%02u:%02u.%03u flip=%u] %s(%d) %s:%u -> %d (host error %d)\n", hh, mm, ss, ms, cellGcm_flip_request_count(),
            op, s, ip, a ? ntohs(a->sin_port) : 0, n, err);
 }
 
@@ -607,7 +694,7 @@ int32_t sys_net_bnet_send(int32_t s, const void* buf, uint32_t len, int32_t flag
     if (!valid_socket(s)) return fail(SYS_NET_EBADF);
     if (would_block(s, flags, POLLOUT)) return fail(SYS_NET_EWOULDBLOCK);
     int n = send(s_sockets[s].host_fd, GUEST_PTR(EA(buf), const char*), (int)len, PS3_NET_HOST_SEND_FLAGS);
-    if (net_trace()) trace("send", s, n, NULL);
+    if (net_trace()) { trace("send", s, n, NULL); trace_hex(GUEST_PTR(EA(buf), const char*), n); }
     return n == HOST_SOCKET_ERROR ? host_fail() : n;
 }
 
@@ -625,7 +712,11 @@ int32_t sys_net_bnet_sendto(int32_t s, const void* buf, uint32_t len, int32_t fl
     if (would_block(s, flags, POLLOUT)) return fail(SYS_NET_EWOULDBLOCK);
     int n = sendto(s_sockets[s].host_fd, GUEST_PTR(EA(buf), const char*), (int)len, PS3_NET_HOST_SEND_FLAGS,
                    (struct sockaddr*)&a, sizeof(a));
-    if (net_trace()) trace("sendto", s, n, &a);
+    if (net_trace()) { trace("sendto", s, n, &a); trace_hex(GUEST_PTR(EA(buf), const char*), n); }
+    /* hackversus: the fight frame the title just sent (.hack//Versus: 72-byte packets, frame at +4), for
+     * HV_CALLTRACE in ppu_hle.cpp. */
+    if (len == 72) { extern volatile uint32_t g_hv_netframe; const unsigned char* b = GUEST_PTR(EA(buf), const unsigned char*);
+                     g_hv_netframe = (uint32_t)b[4] << 24 | (uint32_t)b[5] << 16 | (uint32_t)b[6] << 8 | b[7]; }
     return n == HOST_SOCKET_ERROR ? host_fail() : n;
 }
 
@@ -634,7 +725,7 @@ int32_t sys_net_bnet_recv(int32_t s, void* buf, uint32_t len, int32_t flags)
     if (!valid_socket(s)) return fail(SYS_NET_EBADF);
     if (would_block(s, flags, POLLIN)) return fail(SYS_NET_EWOULDBLOCK);
     int n = recv(s_sockets[s].host_fd, GUEST_PTR(EA(buf), char*), (int)len, host_recv_flags(flags));
-    if (net_trace() && n != HOST_SOCKET_ERROR) trace("recv", s, n, NULL);
+    if (net_trace() && n != HOST_SOCKET_ERROR) { trace("recv", s, n, NULL); trace_hex(GUEST_PTR(EA(buf), const char*), n); }
     return n == HOST_SOCKET_ERROR ? host_fail() : n;
 }
 
@@ -665,7 +756,7 @@ int32_t sys_net_bnet_recvfrom(int32_t s, void* buf, uint32_t len, int32_t flags,
         }
         break;
     } while (1);
-    if (net_trace()) trace("recvfrom", s, n, &a);
+    if (net_trace()) { trace("recvfrom", s, n, &a); trace_hex(GUEST_PTR(EA(buf), const char*), n); }
     write_sockaddr(EA(from), EA(fromlen), &a);
     if (from && s_sockets[s].p2p) vm_write16(EA(from) + 8, s_sockets[s].vport);
     return n;
@@ -1031,7 +1122,7 @@ uint32_t sys_net_errno_loc(void)
 #define RET_S(v) (ctx->gpr[3] = (uint64_t)(int64_t)(int32_t)(v))
 #define RET_U(v) (ctx->gpr[3] = (uint64_t)(uint32_t)(v))
 
-static void h_socket(ppu_context* ctx)      { RET_S(sys_net_bnet_socket(S32(3), S32(4), S32(5))); }
+static void h_socket(ppu_context* ctx)      { if (net_trace() > 1 && ctx->gpr[4] == 6) { extern uint32_t cellGcm_flip_request_count(void); printf("[sys_net] P2P datagram socket at flip %u\n", cellGcm_flip_request_count()); } RET_S(sys_net_bnet_socket(S32(3), S32(4), S32(5))); }
 static void h_close(ppu_context* ctx)       { RET_S(sys_net_bnet_close(S32(3))); }
 static void h_bind(ppu_context* ctx)        { RET_S(sys_net_bnet_bind(S32(3), PTR(4), R32(5))); }
 static void h_listen(ppu_context* ctx)      { RET_S(sys_net_bnet_listen(S32(3), S32(4))); }
@@ -1087,4 +1178,5 @@ void ps3_net_host_register(unsigned int (*guest_alloc)(unsigned int size, unsign
         ps3_hle_register_ctx(ps3_compute_nid(tab[i].name), tab[i].name, tab[i].fn);
     printf("[sys_net] PS3_NET_ONLINE: host sockets registered (%u exports)\n",
            (unsigned)(sizeof(tab) / sizeof(tab[0])));
+    p2p_park_open();
 }

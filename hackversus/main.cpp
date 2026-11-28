@@ -266,6 +266,25 @@ static void vblank_clock()
 #else
         std::this_thread::sleep_until(next);
 #endif
+        /* HV_VBLANK_LOCK=1 (online): no more than two beats per flip the game asked for, so a frame that ran
+         * long does not count as three or four vblanks on one machine and two on the other. .hack//Versus
+         * online keeps both machines in step on frame numbers; a beat that depends on how long a frame took
+         * desynchronises them ("Connection to opponent lost"). With no flip for 200 ms (loading) the beat runs
+         * free again. */
+        { static int lock = -1; if (lock < 0) { const char* e = getenv("HV_VBLANK_LOCK"); lock = e && e[0] == '1'; }
+          if (lock) {
+              static unsigned beats_since_flip = 0, last_req = 0;
+              static auto stalled_since = clk::now();
+              const unsigned req = cellGcm_flip_request_count();
+              if (req != last_req) { last_req = req; beats_since_flip = 0; stalled_since = clk::now(); }
+              while (beats_since_flip >= 2 && clk::now() - stalled_since < std::chrono::milliseconds(200)) {
+                  std::this_thread::sleep_for(std::chrono::microseconds(250));
+                  const unsigned r2 = cellGcm_flip_request_count();
+                  if (r2 != last_req) { last_req = r2; beats_since_flip = 0; stalled_since = clk::now(); }
+              }
+              beats_since_flip++;
+              next = clk::now();   /* the beat restarts from here: no catch-up burst after a held beat */
+          } }
         cellGcmTickVBlank();
         cellGcmTickFlip();
         cellGcm_fifo_kick();
@@ -825,6 +844,66 @@ static void pc_prepare(int* argc, char*** argv)
 }
 #endif
 
+#ifdef _WIN32
+/* HV_WATCH=<guest hex address> (online desync hunt, PC only): a hardware write breakpoint (DR0, 4 bytes) on that
+ * guest word in every thread; each write is logged with the host thread, the instruction after it (exe offset,
+ * resolve with llvm-symbolizer/nm) and the new value. Threads are re-armed every 200 ms (new ones appear). */
+#include <tlhelp32.h>
+extern "C" volatile uint32_t g_hv_netframe;
+static uintptr_t s_watch_host;
+static LONG CALLBACK hv_watch_handler(EXCEPTION_POINTERS* e)
+{
+    if (e->ExceptionRecord->ExceptionCode != EXCEPTION_SINGLE_STEP || !(e->ContextRecord->Dr6 & 1)) return EXCEPTION_CONTINUE_SEARCH;
+    const uint32_t v = _byteswap_ulong(*(volatile uint32_t*)s_watch_host);
+    fprintf(stderr, "[watch] f=%u tid=%lu exe+0x%llx val=%08X\n", g_hv_netframe, GetCurrentThreadId(),
+            (unsigned long long)(e->ContextRecord->Rip - (uintptr_t)GetModuleHandleW(NULL)), v);
+    e->ContextRecord->Dr6 = 0;
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
+static DWORD WINAPI hv_watch_thread(LPVOID)
+{
+    const DWORD me = GetCurrentThreadId(), pid = GetCurrentProcessId();
+    for (;;) {
+        HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        THREADENTRY32 te; te.dwSize = sizeof te;
+        for (BOOL ok = Thread32First(snap, &te); ok; ok = Thread32Next(snap, &te)) {
+            if (te.th32OwnerProcessID != pid || te.th32ThreadID == me) continue;
+            HANDLE t = OpenThread(THREAD_GET_CONTEXT | THREAD_SET_CONTEXT | THREAD_SUSPEND_RESUME, FALSE, te.th32ThreadID);
+            if (!t) continue;
+            if (SuspendThread(t) != (DWORD)-1) {
+                CONTEXT c; memset(&c, 0, sizeof c); c.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+                if (GetThreadContext(t, &c) && c.Dr0 != s_watch_host) {
+                    c.Dr0 = s_watch_host;
+                    c.Dr7 = (c.Dr7 & ~0xF0003ull) | 1ull /* L0 */ | (1ull << 16) /* write */ | (3ull << 18) /* 4 bytes */;
+                    SetThreadContext(t, &c);
+                }
+                ResumeThread(t);
+            }
+            CloseHandle(t);
+        }
+        CloseHandle(snap);
+        Sleep(200);
+    }
+}
+static void hv_watch_start(void)
+{
+    const char* e = getenv("HV_WATCH");
+    if (!e || !*e) return;
+    s_watch_host = (uintptr_t)(vm_base + (strtoul(e, NULL, 16) & ~3ul));
+    AddVectoredExceptionHandler(1, hv_watch_handler);
+    CreateThread(NULL, 0, hv_watch_thread, NULL, 0, NULL);
+    fprintf(stderr, "[watch] write breakpoint on guest 0x%08lX\n", strtoul(e, NULL, 16) & ~3ul);
+}
+/* Re-target the breakpoint from guest-side instrumentation (the hook that finds the object to watch);
+ * only when HV_WATCH is set (HV_WATCH=0 arms nothing until this is called). */
+extern "C" void hv_watch_set(uint32_t guest)
+{
+    if (!s_watch_host) return;
+    s_watch_host = (uintptr_t)(vm_base + (guest & ~3u));
+    fprintf(stderr, "[watch] now on guest 0x%08X (f=%u)\n", guest & ~3u, g_hv_netframe);
+}
+#endif
+
 int main(int argc, char** argv)
 {
 #ifdef HV_APK
@@ -898,6 +977,9 @@ int main(int argc, char** argv)
     ppu_sysprx_register();   /* boot-critical CRT */
     ppu_fs_register();       /* cellFs over the game directory */
     lv2_init_syscalls();     /* the lv2 syscall table */
+#ifdef _WIN32
+    hv_watch_start();        /* HV_WATCH (online desync hunt) */
+#endif
 
     /* Install the guest-callback hook, then start the frame clock. It no-ops
      * until the title registers its vblank and flip handlers during init. */
