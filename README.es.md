@@ -19,6 +19,7 @@ reproduce sobre Vulkan.
 - [Descargar y jugar](#descargar-y-jugar)
 - [Controles](#controles)
 - [Opciones](#opciones-hv_envtxt)
+- [Versus online](#versus-online-experimental)
 - [Mods de personajes](#mods-de-personajes-experimental)
 - [Problemas conocidos](#problemas-conocidos)
 - [Compilar desde el código](#compilar-desde-el-código)
@@ -115,6 +116,35 @@ Windows.
 | `HV_LOG=0` | No escribir `log.txt`. |
 | `PS3RECOMP_VK_FULLSCREEN=0` | Windows: arrancar en ventana. |
 
+## Versus online (experimental)
+
+El **VERSUS MODE > Online** propio del juego funciona con [psnr](https://github.com/sp00nznet/psnr), un servidor
+pequeño que reemplaza el emparejamiento de PSN. Windows y Android pueden jugar entre sí. La pelea va directo entre
+los dos jugadores; el servidor solo los junta en la misma sala.
+
+1. **Una persona corre el servidor.** En Windows, abre `start-online-server.cmd` del zip de Windows (inicia
+   `psnr.exe`) y permítelo en el aviso del firewall (redes privadas). Escucha en el puerto TCP 36100. Busca la IP de
+   ese PC con `ipconfig` (por ejemplo `192.168.1.10`).
+2. **Cada jugador** agrega estas líneas a `hv_env.txt` (Windows: junto a `hackversus.exe`; Android:
+   `Android/data/com.hackversus.port/files/PS3/`, accesible desde un PC por USB), con la IP del servidor y un nombre
+   propio (3-16 letras, números, `-` o `_`):
+   ```
+   PS3_NET_ONLINE=1
+   PSNR_SERVER=192.168.1.10
+   PS3_NP_ONLINE_ID=Kite
+   ```
+   En el PC que corre el servidor, `PSNR_SERVER=127.0.0.1`.
+3. En el juego: **VERSUS MODE > Online > Casual Match**. Un jugador elige **Create Match** y el otro **Quick Match**.
+   Luego selección de personaje, escenario y pelea.
+
+- **Misma red (Wi-Fi / LAN):** eso es todo.
+- **Por internet:** lo más fácil es una LAN virtual (Tailscale, ZeroTier, Radmin VPN...): todos se unen y
+  `PSNR_SERVER` es la dirección del PC servidor en esa red. Abrir puertos en el router (TCP 36100 al servidor, UDP
+  3658 a cada jugador) todavía no se ha probado.
+- Dos copias en un mismo PC necesitan un `PS3_NP_ONLINE_ID` distinto cada una y `PS3_NET_P2P_PORT=3659` en la segunda.
+- Probado: dos copias en un PC con Windows, 12 peleas seguidas en sincronía. Android ↔ Windows por Wi-Fi todavía no
+  se ha probado. Si una pelea termina con "Connection to opponent lost", avísanos con los dos `log.txt`.
+
 ## Mods de personajes (experimental)
 
 El port puede agregar otro modelo a un personaje **como un color extra** en la selección de personaje, sin tocar los
@@ -197,7 +227,7 @@ comentarios del código.
 ## Créditos y licencia
 
 - CyberConnect2 y Bandai Namco, creadores de .hack//Versus.
-- [sp00nznet](https://github.com/sp00nznet/ps3recomp), por ps3recomp.
+- [sp00nznet](https://github.com/sp00nznet/ps3recomp), por ps3recomp y [psnr](https://github.com/sp00nznet/psnr) (MIT).
 - El equipo del parche de traducción al inglés de .hack//Versus.
 - SDL2, glslang, el Android NDK y llvm-mingw.
 
