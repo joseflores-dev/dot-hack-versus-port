@@ -174,6 +174,12 @@ original. Requiere la v0.4.1 o posterior (APK o Windows). Para hacer los tuyos, 
   cambiar.
 - Sin online, trofeos ni música personalizada.
 - Tras sesiones largas el teléfono se calienta y baja su velocidad; es el teléfono, no el port.
+- **GPU Arm Mali / Immortalis** (MediaTek Dimensity, Exynos y Tensor, como la Galaxy Tab S11) mostraban la pantalla
+  rosa: sus drivers Vulkan no pueden leer las texturas DXT (BC1-3) del juego, así que todas caían en la textura
+  magenta de "nada enlazado". Ahora el port decodifica DXT a RGBA8 en la CPU cuando la GPU no tiene
+  `textureCompressionBC` (`log.txt` dice entonces `no BC texture support: decoding DXT textures on the CPU`). Gasta
+  más memoria de GPU y algo de tiempo de carga; Adreno sigue con la ruta nativa. Aún sin confirmar en un dispositivo
+  Mali: los informes son bienvenidos.
 
 **Próximamente:** Versus online entre PC y Android con un servidor de lobby de reemplazo (los servidores originales
 ya no existen).
@@ -216,7 +222,7 @@ dispositivo se detecta solo) y `win_fight.sh` (PC, llega a una pelea CPU contra 
 
 El toolkit está en `ps3recomp-0.18.0/` con los cambios de este port (licencia MIT). Lo principal: un backend Vulkan
 para Android (render passes fusionados, lotes de dibujo, hilo de envío, present asíncrono, precreación de pipelines),
-registros de shader escalarizados para Adreno, trabajos SPURS en hilos paralelos, colas de eventos SPU para el driver
+registros de shader escalarizados para Adreno, decodificación DXT en CPU para GPU sin texturas BC (Mali), trabajos SPURS en hilos paralelos, colas de eventos SPU para el driver
 de sonido, VMX y coma flotante escalar en NEON, lectura de vértices e índices con NEON, un `cellOskDialog` funcional,
 guardado, pad táctil y mando, y un gancho de lectura de archivos que usan los mods de personajes. Para Windows: el
 backend Vulkan compilado con mingw, SDL2 para mando y audio, un hilo de callbacks GCM y el teclado como respaldo. El

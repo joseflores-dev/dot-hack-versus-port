@@ -2750,6 +2750,7 @@ typedef struct vk_eng_obj {
     u8       cube;                   /* TEXTURE: six layers, a CUBE view    */
     u8       snapshot;               /* COLOR: a feedback copy, never a target */
     u32      mips;                   /* TEXTURE: levels the image was created with */
+    u8       soft_bc;                /* TEXTURE: RSX_TEXFMT_BC* expanded to RGBA8 on upload, 0 = no */
 } vk_eng_obj;
 
 static vk_eng_obj s_eobj[VK_ENG_MAX_OBJ];
@@ -3230,11 +3231,21 @@ static u32 vk_eng_texture_create(void* user, rsx_be_format fmt, u32 w, u32 h,
 {
     (void)user;
     u32 bpp;
-    const VkFormat vf = vk_eng_format(fmt, &bpp);
-    const int bc = (fmt == RSX_BE_FMT_BC1 || fmt == RSX_BE_FMT_BC2 || fmt == RSX_BE_FMT_BC3);
-    if (vf == VK_FORMAT_UNDEFINED || !w || !h || w > vk_max_dim() || h > vk_max_dim() ||
-        (bc && !s_vk.bc_ok))
+    VkFormat vf = vk_eng_format(fmt, &bpp);
+    int bc = (fmt == RSX_BE_FMT_BC1 || fmt == RSX_BE_FMT_BC2 || fmt == RSX_BE_FMT_BC3);
+    if (vf == VK_FORMAT_UNDEFINED || !w || !h || w > vk_max_dim() || h > vk_max_dim())
         return 0;
+    /* No textureCompressionBC (Arm Mali / Immortalis, PowerVR): refusing the
+     * texture left every DXT unit on the magenta dummy -- a pink screen. Keep
+     * an RGBA8 image instead and expand the blocks on the CPU at upload. */
+    u8 soft_bc = 0;
+    if (bc && !s_vk.bc_ok) {
+        static int said;
+        if (!said) { said = 1; VK_LOG("no BC texture support: decoding DXT textures on the CPU\n"); }
+        soft_bc = (u8)(fmt == RSX_BE_FMT_BC1 ? RSX_TEXFMT_BC1
+                     : fmt == RSX_BE_FMT_BC2 ? RSX_TEXFMT_BC2 : RSX_TEXFMT_BC3);
+        vf = VK_FORMAT_R8G8B8A8_UNORM; bpp = 4; bc = 0;
+    }
     const int cube = (faces == 6);
     if ((faces != 1 && !cube) || (cube && w != h)) return 0;   /* cube faces are square */
     if (!mips) mips = 1;
@@ -3261,7 +3272,7 @@ static u32 vk_eng_texture_create(void* user, rsx_be_format fmt, u32 w, u32 h,
         vk_eng_make_view(o->im.img, vf, mips, vk_remap(remap, rsx_fmt), cube, &o->im.view))
         goto fail;
     o->kind = VK_ENG_TEXTURE; o->fmt = vf; o->w = w; o->h = h; o->cube = (u8)cube; o->mips = mips;
-    o->bpp = bc ? 0 : bpp; o->block = bc ? bpp : 0;
+    o->bpp = bc ? 0 : bpp; o->block = bc ? bpp : 0; o->soft_bc = soft_bc;
     /* UNDEFINED -> GENERAL for every level and face before the uploads arrive. */
     if (vk_begin()) goto fail;
     vk_barrier_image(o->im.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED);
@@ -3279,6 +3290,22 @@ static void vk_eng_texture_upload(void* user, u32 texture, u32 face, u32 mip, u3
     (void)user;
     vk_eng_obj* o = vk_eng_get(texture, VK_ENG_TEXTURE);
     if (!o || !src || !row_bytes || !rows || face >= (o->cube ? 6u : 1u) || mip >= o->mips) return;
+    if (o->soft_bc) {
+        static u8* buf;
+        static size_t cap;
+        const size_t need = (size_t)w * h * 4u;
+        if (need > cap) {
+            u8* n = (u8*)realloc(buf, need);
+            if (!n) return;
+            buf = n; cap = need;
+        }
+        if (rows < (h + 3u) / 4u ||
+            rsx_texture_bc_to_rgba8(buf, w * 4u, (const u8*)src, row_bytes, w, h,
+                                    (rsx_texfmt)o->soft_bc))
+            return;
+        vk_eng_upload_rows(o->im.img, face, mip, w, h, (size_t)w * 4u, h, buf, w * 4u);
+        return;
+    }
     /* A BC row is a row of 4x4 blocks; the engine's `rows` already counts them. */
     const size_t tight = o->block ? (size_t)((w + 3u) / 4u) * o->block : (size_t)w * o->bpp;
     vk_eng_upload_rows(o->im.img, face, mip, w, h, tight, rows, src, row_bytes);

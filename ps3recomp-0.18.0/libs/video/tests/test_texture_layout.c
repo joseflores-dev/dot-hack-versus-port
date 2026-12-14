@@ -619,6 +619,59 @@ static void test_decode_compressed_is_verbatim(void)
     CHECK_EQ(dst[16], 0xA5);          /* padding untouched */
 }
 
+/* BC1 block: c0 = pure red, c1 = pure blue, row 0 indices 0,1,2,3. */
+static void bc1_block(u8 b[8], u16 c0, u16 c1, u32 idx)
+{
+    b[0] = (u8)c0; b[1] = (u8)(c0 >> 8); b[2] = (u8)c1; b[3] = (u8)(c1 >> 8);
+    b[4] = (u8)idx; b[5] = (u8)(idx >> 8); b[6] = (u8)(idx >> 16); b[7] = (u8)(idx >> 24);
+}
+
+static void test_bc1_to_rgba8(void)
+{
+    u8 blk[8], px[4 * 4 * 4];
+    bc1_block(blk, 0xF800, 0x001F, 0xE4);              /* row 0: 0,1,2,3 */
+    CHECK_EQ(rsx_texture_bc_to_rgba8(px, 16, blk, 8, 4, 4, RSX_TEXFMT_BC1), 0);
+    CHECK_EQ(px[0], 255); CHECK_EQ(px[2], 0);   CHECK_EQ(px[3], 255);   /* red  */
+    CHECK_EQ(px[4], 0);   CHECK_EQ(px[6], 255); CHECK_EQ(px[7], 255);   /* blue */
+    CHECK_EQ(px[8], 170); CHECK_EQ(px[10], 85);                         /* 2/3 red */
+    CHECK_EQ(px[12], 85); CHECK_EQ(px[14], 170);                        /* 1/3 red */
+    CHECK_EQ(px[16], 255); CHECK_EQ(px[18], 0);                         /* row 1: index 0 */
+
+    /* c0 <= c1: three colours and index 3 is transparent black. */
+    bc1_block(blk, 0x001F, 0xF800, 0xE4);
+    CHECK_EQ(rsx_texture_bc_to_rgba8(px, 16, blk, 8, 4, 4, RSX_TEXFMT_BC1), 0);
+    CHECK_EQ(px[8], 128); CHECK_EQ(px[10], 128); CHECK_EQ(px[11], 255);
+    CHECK_EQ(px[12], 0);  CHECK_EQ(px[14], 0);   CHECK_EQ(px[15], 0);
+}
+
+static void test_bc2_bc3_alpha(void)
+{
+    u8 blk[16], px[4 * 4 * 4];
+    memset(blk, 0, sizeof blk);
+    blk[0] = 0xF0;                                     /* BC2: texel 0 = 0, texel 1 = 15 */
+    bc1_block(blk + 8, 0x07E0, 0x07E0, 0);
+    CHECK_EQ(rsx_texture_bc_to_rgba8(px, 16, blk, 16, 4, 4, RSX_TEXFMT_BC2), 0);
+    CHECK_EQ(px[3], 0); CHECK_EQ(px[7], 255); CHECK_EQ(px[1], 255);
+
+    memset(blk, 0, sizeof blk);
+    blk[0] = 255; blk[1] = 0;                          /* BC3: 8-entry ramp */
+    blk[2] = 0x88; blk[3] = 0x06;                      /* texels 0..3 -> 0,1,2,3 */
+    bc1_block(blk + 8, 0x07E0, 0x07E0, 0);
+    CHECK_EQ(rsx_texture_bc_to_rgba8(px, 16, blk, 16, 4, 4, RSX_TEXFMT_BC3), 0);
+    CHECK_EQ(px[3], 255); CHECK_EQ(px[7], 0); CHECK_EQ(px[11], 219); CHECK_EQ(px[15], 182);
+}
+
+/* A level smaller than its block writes only its own texels. */
+static void test_bc_small_level_and_rejects(void)
+{
+    u8 blk[8], px[2 * 8];
+    bc1_block(blk, 0xF800, 0x001F, 0);
+    memset(px, 0xA5, sizeof px);
+    CHECK_EQ(rsx_texture_bc_to_rgba8(px, 8, blk, 8, 1, 2, RSX_TEXFMT_BC1), 0);
+    CHECK_EQ(px[0], 255); CHECK_EQ(px[4], 0xA5); CHECK_EQ(px[8], 255); CHECK_EQ(px[12], 0xA5);
+    CHECK_EQ(rsx_texture_bc_to_rgba8(px, 8, blk, 8, 1, 2, RSX_TEXFMT_R8G8B8A8), -1);
+}
+
 /* Nothing should be written through a null or zero-sized request. */
 static void test_decode_rejects_nonsense(void)
 {
@@ -863,6 +916,9 @@ int main(void)
     test_decode_g8b8_swizzled();
     test_decode_swizzled_sizes();
     test_decode_compressed_is_verbatim();
+    test_bc1_to_rgba8();
+    test_bc2_bc3_alpha();
+    test_bc_small_level_and_rejects();
     test_decode_rejects_nonsense();
     test_remap_identity();
     test_remap_identity_packs_to_d3d_default();

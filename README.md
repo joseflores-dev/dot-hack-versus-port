@@ -173,6 +173,12 @@ or later (Windows: v0.4.1 or later). To make your own, see [tools/mods](tools/mo
   changed later.
 - No online, trophies or custom music.
 - After long sessions the phone heats up and slows down; that is the phone, not the port.
+- **Arm Mali / Immortalis GPUs** (MediaTek Dimensity, Exynos and Tensor devices such as the Galaxy Tab S11) showed a
+  pink screen: their Vulkan drivers cannot sample the game's DXT (BC1-3) textures, so every texture fell back to the
+  magenta "nothing bound" placeholder. The port now decodes DXT to RGBA8 on the CPU when the GPU lacks
+  `textureCompressionBC` (`log.txt` then says `no BC texture support: decoding DXT textures on the CPU`). It costs
+  more GPU memory and a little load time; Adreno keeps the native path. Not yet confirmed on a Mali device: reports
+  welcome.
 
 **Roadmap:** online Versus between PC and Android through a replacement lobby server (the original servers are gone).
 
@@ -213,7 +219,7 @@ detected automatically) and `win_fight.sh` (PC, reaches a CPU vs CPU fight with 
 
 The toolkit is in `ps3recomp-0.18.0/` with this port's changes (MIT licence). Highlights: a Vulkan backend for
 Android (merged render passes, draw batches, a submit thread, asynchronous present, pipeline prewarm), shader
-register files scalarised for Adreno, SPURS jobs in parallel threads, SPU event queues for the sound driver, VMX and
+register files scalarised for Adreno, a CPU DXT decode for GPUs without BC textures (Mali), SPURS jobs in parallel threads, SPU event queues for the sound driver, VMX and
 scalar FP on NEON, NEON vertex and index fetch, a working `cellOskDialog`, saving, touch pad and controller, and a
 file-read hook used by the character mods. For Windows: the Vulkan backend built with mingw, SDL2 for pad and audio,
 a GCM callback thread and the keyboard fallback. The ISO reader (`hackversus/isofs.c`) sits under the host file API.
