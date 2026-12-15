@@ -174,12 +174,13 @@ original. Requiere la v0.4.1 o posterior (APK o Windows). Para hacer los tuyos, 
   cambiar.
 - Sin online, trofeos ni música personalizada.
 - Tras sesiones largas el teléfono se calienta y baja su velocidad; es el teléfono, no el port.
-- **GPU Arm Mali / Immortalis** (MediaTek Dimensity, Exynos y Tensor, como la Galaxy Tab S11) mostraban la pantalla
-  rosa: sus drivers Vulkan no pueden leer las texturas DXT (BC1-3) del juego, así que todas caían en la textura
-  magenta de "nada enlazado". Ahora el port decodifica DXT a RGBA8 en la CPU cuando la GPU no tiene
-  `textureCompressionBC` (`log.txt` dice entonces `no BC texture support: decoding DXT textures on the CPU`). Gasta
-  más memoria de GPU y algo de tiempo de carga; Adreno sigue con la ruta nativa. Aún sin confirmar en un dispositivo
-  Mali: los informes son bienvenidos.
+- **GPU Arm Mali / Immortalis:** una Galaxy Tab S11 (MediaTek, Mali-G925 Immortalis MC12) mostraba la pantalla rosa:
+  su driver Vulkan no puede leer las texturas DXT (BC1-3) del juego, así que todas caían en la textura magenta de
+  "nada enlazado". Ahora el port decodifica DXT a RGBA8 en la CPU cuando la GPU no tiene `textureCompressionBC`
+  (`log.txt` dice entonces `no BC texture support: decoding DXT textures on the CPU`). Gasta más memoria de GPU y
+  algo de tiempo de carga; Adreno sigue con la ruta nativa. Probado solo en la Tab S11, donde el juego arranca y se
+  juega con las texturas bien; otros dispositivos Mali (otros Dimensity, Exynos, Tensor) no se probaron: los informes
+  son bienvenidos.
 
 **Próximamente:** Versus online entre PC y Android con un servidor de lobby de reemplazo (los servidores originales
 ya no existen).
@@ -193,9 +194,13 @@ No se instala nada en el sistema. Las herramientas viven en una carpeta comparti
 <summary>Pasos</summary>
 
 1. **Herramientas** (no incluidas), en la carpeta de herramientas: Android NDK r30, CMake ≥ 3.28, Ninja, JDK 17,
-   build-tools 35.0.1, el `android.jar` de la API 35 y SDL2 + glslang para `arm64-v8a` en `sysroot-android/`. En el
-   proyecto: Python 3.10 en `.venv/` con `pip install -r ps3recomp-0.18.0/requirements.txt`.
-2. **Traducir el juego** una vez (`game/EBOOT.ELF` es el ejecutable descifrado, por ejemplo volcado por un emulador):
+   build-tools 35.0.1, el `android.jar` de la API 35 y SDL2 + glslang para `arm64-v8a` en `sysroot-android/` (SDL2
+   2.32.10, la versión de `apk/java/org/libsdl`; glslang con HLSL). En el proyecto: Python 3.10 en `.venv/` con
+   `pip install -r ps3recomp-0.18.0/requirements.txt`.
+2. **Traducir el juego** una vez. `game/EBOOT.ELF` es el ejecutable descifrado: saca `EBOOT.BIN` de la ISO con
+   `python tools/iso_extract.py <tu.iso> get PS3_GAME/USRDIR/EBOOT.BIN game/EBOOT.BIN`, descífralo con
+   [RPCS3](https://rpcs3.net) (`rpcs3 --decrypt game/EBOOT.BIN`, o Utilities > Decrypt PS3 Binaries) y renombra el
+   `game/EBOOT.elf` que escribe a `EBOOT.ELF`.
    ```
    P=.venv/Scripts/python; R=ps3recomp-0.18.0/tools
    $P $R/ppu_loader.py game/EBOOT.ELF -o analysis/
@@ -203,10 +208,17 @@ No se instala nada en el sistema. Las herramientas viven en una carpeta comparti
    $P $R/extract_spu_images.py game/EBOOT.ELF --output spu_programs/
    $P $R/ppu_lifter.py game/EBOOT.ELF --functions analysis/functions.json --hle-stubs analysis/EBOOT.imports.json \
        --code-end 0x7bf7b0 --chunks 64 -o recomp/
+   $P tools/extract_spu_jobs.py game/EBOOT.ELF spu_jobs/
    ```
-   Los trabajos SPURS (skinning) se vuelcan en el teléfono con `SPU_DUMP_MISS=<carpeta>` a `spu_jobs/*.elf`.
-3. **APK:** `tools/build_apk.sh` → `out/hackversus.apk`. Los scripts insertan los ganchos del port en el código
-   generado (`tools/apply_recomp_hooks.py`) antes de compilar.
+   Los cinco trabajos SPURS del juego (entre ellos el skinning) están en el EBOOT como código en bruto, no como ELF,
+   así que `extract_spu_images.py` no los ve; `tools/extract_spu_jobs.py` los encuentra por la TOC y los guarda como
+   `spu_jobs/*.elf`. Sin ellos el juego se queda en negro al arrancar (`log.txt`: `SPURS job dispatch of an SPU
+   program with no lifted image`). Un trabajo que no encuentre se puede volcar igual en el teléfono con
+   `SPU_DUMP_MISS=<carpeta>` y añadir con `extract_spu_jobs.py game/EBOOT.ELF spu_jobs/ --raw <volcado.bin>`.
+3. **APK:** `tools/build_apk.sh` → `out/hackversus.apk`. Antes de compilar, los scripts dejan el código generado como
+   lo espera el runtime (`tools/prepare_recomp.py`: fin de línea LF, el contexto `__restrict`, la copia
+   `PPU_MM_SNAP` publicada una vez, `tools/decomp/patch_ppu_mm.py`) e insertan en él los ganchos del port
+   (`tools/apply_recomp_hooks.py`).
    Los releases usan una compilación guiada por perfil: `HV_PGO=gen` para un APK instrumentado, jugar una pelea,
    unir el perfil con `llvm-profdata merge -o pgo/fight.profdata hackversus.profraw` y compilar con
    `HV_PGO=use:<ruta>`.

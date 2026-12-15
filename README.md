@@ -173,12 +173,12 @@ or later (Windows: v0.4.1 or later). To make your own, see [tools/mods](tools/mo
   changed later.
 - No online, trophies or custom music.
 - After long sessions the phone heats up and slows down; that is the phone, not the port.
-- **Arm Mali / Immortalis GPUs** (MediaTek Dimensity, Exynos and Tensor devices such as the Galaxy Tab S11) showed a
-  pink screen: their Vulkan drivers cannot sample the game's DXT (BC1-3) textures, so every texture fell back to the
-  magenta "nothing bound" placeholder. The port now decodes DXT to RGBA8 on the CPU when the GPU lacks
-  `textureCompressionBC` (`log.txt` then says `no BC texture support: decoding DXT textures on the CPU`). It costs
-  more GPU memory and a little load time; Adreno keeps the native path. Not yet confirmed on a Mali device: reports
-  welcome.
+- **Arm Mali / Immortalis GPUs** showed a pink screen on a Galaxy Tab S11 (MediaTek, Mali-G925 Immortalis MC12): its
+  Vulkan driver cannot sample the game's DXT (BC1-3) textures, so every texture fell back to the magenta "nothing
+  bound" placeholder. The port now decodes DXT to RGBA8 on the CPU when the GPU lacks `textureCompressionBC`
+  (`log.txt` then says `no BC texture support: decoding DXT textures on the CPU`). It costs more GPU memory and a
+  little load time; Adreno keeps the native path. Tested only on the Tab S11, where the game boots and plays with the
+  right textures; other Mali devices (other Dimensity chips, Exynos, Tensor) are untested: reports welcome.
 
 **Roadmap:** online Versus between PC and Android through a replacement lobby server (the original servers are gone).
 
@@ -191,9 +191,13 @@ Nothing is installed system-wide. The toolchains live in one folder shared with 
 <summary>Build steps</summary>
 
 1. **Toolchain** (not included), in the toolchains folder: Android NDK r30, CMake ≥ 3.28, Ninja, JDK 17,
-   build-tools 35.0.1 and the API 35 `android.jar`, and SDL2 + glslang for `arm64-v8a` in `sysroot-android/`. In the
-   project: Python 3.10 in `.venv/` with `pip install -r ps3recomp-0.18.0/requirements.txt`.
-2. **Lift the game** once (`game/EBOOT.ELF` is the decrypted executable, e.g. dumped by an emulator):
+   build-tools 35.0.1 and the API 35 `android.jar`, and SDL2 + glslang for `arm64-v8a` in `sysroot-android/` (SDL2
+   2.32.10, the version of `apk/java/org/libsdl`; glslang with HLSL). In the project: Python 3.10 in `.venv/` with
+   `pip install -r ps3recomp-0.18.0/requirements.txt`.
+2. **Lift the game** once. `game/EBOOT.ELF` is the decrypted executable: take `EBOOT.BIN` out of the ISO with
+   `python tools/iso_extract.py <your.iso> get PS3_GAME/USRDIR/EBOOT.BIN game/EBOOT.BIN`, decrypt it with
+   [RPCS3](https://rpcs3.net) (`rpcs3 --decrypt game/EBOOT.BIN`, or Utilities > Decrypt PS3 Binaries) and rename the
+   `game/EBOOT.elf` it writes to `EBOOT.ELF`.
    ```
    P=.venv/Scripts/python; R=ps3recomp-0.18.0/tools
    $P $R/ppu_loader.py game/EBOOT.ELF -o analysis/
@@ -201,10 +205,17 @@ Nothing is installed system-wide. The toolchains live in one folder shared with 
    $P $R/extract_spu_images.py game/EBOOT.ELF --output spu_programs/
    $P $R/ppu_lifter.py game/EBOOT.ELF --functions analysis/functions.json --hle-stubs analysis/EBOOT.imports.json \
        --code-end 0x7bf7b0 --chunks 64 -o recomp/
+   $P tools/extract_spu_jobs.py game/EBOOT.ELF spu_jobs/
    ```
-   The SPURS jobs (skinning) are dumped on the phone with `SPU_DUMP_MISS=<dir>` into `spu_jobs/*.elf`.
-3. **APK:** `tools/build_apk.sh` → `out/hackversus.apk`. The scripts patch the port's hooks into the generated code
-   (`tools/apply_recomp_hooks.py`) before compiling.
+   The game's five SPURS jobs (skinning among them) are in the EBOOT as raw code, not ELFs, so
+   `extract_spu_images.py` misses them; `tools/extract_spu_jobs.py` finds them through the TOC and saves them as
+   `spu_jobs/*.elf`. Without them the game stays on a black screen at boot (`log.txt`: `SPURS job dispatch of an SPU
+   program with no lifted image`). A job it does not find can still be dumped on the phone with
+   `SPU_DUMP_MISS=<dir>` and added with `extract_spu_jobs.py game/EBOOT.ELF spu_jobs/ --raw <dump.bin>`.
+3. **APK:** `tools/build_apk.sh` → `out/hackversus.apk`. Before compiling, the scripts bring the generated code to
+   the form the runtime expects (`tools/prepare_recomp.py`: LF line endings, the `__restrict` context, the
+   `PPU_MM_SNAP` copy published once, `tools/decomp/patch_ppu_mm.py`) and patch the port's hooks into it
+   (`tools/apply_recomp_hooks.py`).
    Releases use a profile-guided build: `HV_PGO=gen` to build an instrumented APK, play a fight, merge the profile
    with `llvm-profdata merge -o pgo/fight.profdata hackversus.profraw`, then build with `HV_PGO=use:<path>`.
 4. **Windows:** with [llvm-mingw](https://github.com/mstorsjo/llvm-mingw) (ucrt, x86_64) in the toolchains folder, run
