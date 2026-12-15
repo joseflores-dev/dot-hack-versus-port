@@ -30,9 +30,10 @@ OUT=$P/out; B=$P/build-apk-java
 mkdir -p "$OUT"; rm -rf "$B"; mkdir -p "$B/classes" "$B/dex" "$B/res"
 
 # 1. libmain.so
-# Ganchos del port en el código generado (mods de personajes): recomp/ está fuera del repo.
+# recomp/ (fuera del repo) como lo espera el runtime (LF, fase 19, fase 33) y los ganchos del port (mods de personajes).
+python -I tools/prepare_recomp.py recomp || exit 1
 python -I tools/apply_recomp_hooks.py recomp || exit 1
-IN="$W/game/EBOOT.ELF"; for e in spu_jobs/*.elf; do IN="$IN;$W/$e"; done
+IN="$W/game/EBOOT.ELF"; for e in spu_jobs/*.elf; do [ -f "$e" ] || continue; IN="$IN;$W/$e"; done
 # Always reconfigure (cheap): picks up new jobs in spu_jobs/ for PORT_SPU_INPUTS.
 if true; then
     $CM -S hackversus -B $BD -G Ninja -DCMAKE_MAKE_PROGRAM=$TC/ninja.exe \

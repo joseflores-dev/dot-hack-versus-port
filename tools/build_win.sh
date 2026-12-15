@@ -11,8 +11,9 @@ export PATH="$MG/bin:$PATH"
 CM=$TC/cmake-4.4.5-windows-x86_64/bin/cmake
 B=${HV_BUILD_DIR:-build-win}; OUTW=${HV_OUT_DIR:-out-win}   # HV_WIN_FLAGS: flags extra (p. ej. -g)
 
-IN="$W/game/EBOOT.ELF"; for e in spu_jobs/*.elf; do IN="$IN;$W/$e"; done
-# Ganchos del port en el código generado (mods de personajes): recomp/ está fuera del repo.
+IN="$W/game/EBOOT.ELF"; for e in spu_jobs/*.elf; do [ -f "$e" ] || continue; IN="$IN;$W/$e"; done
+# recomp/ (fuera del repo) como lo espera el runtime (LF, fase 19, fase 33) y los ganchos del port (mods de personajes).
+python -I tools/prepare_recomp.py recomp || exit 1
 python -I tools/apply_recomp_hooks.py recomp || exit 1
 $CM -S hackversus -B $B -G Ninja -DCMAKE_MAKE_PROGRAM=$TC/ninja.exe -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_C_COMPILER=$MG/bin/x86_64-w64-mingw32-clang.exe -DCMAKE_CXX_COMPILER=$MG/bin/x86_64-w64-mingw32-clang++.exe \

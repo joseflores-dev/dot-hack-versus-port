@@ -52,6 +52,8 @@ for name, decl, anchor, call in HOOKS:
     if decl in s:
         print('%s: ya tiene el gancho' % name)
         continue
+    # Sin el #include con LF la declaración no entraría y la llamada sí: se repetiría en la siguiente pasada.
+    assert b'#include "ppu_recomp.h"\n' in s, '%s: CRLF o sin #include (correr tools/prepare_recomp.py)' % name
     assert s.count(anchor) == 1, '%s: no se encontró el punto de inserción (¿otra versión del lifter?)' % name
     if call == b'weapon':   # hv_weapon_hook al empezar a contar las armas del selector (objeto de ajuste en +0x54)
         first, second = anchor.split(b'\n', 1)
