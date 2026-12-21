@@ -349,6 +349,89 @@ void rsx_texture_decode(void* dst, u32 dst_pitch,
     }
 }
 
+/* ---- BC1/2/3 software decode ---------------------------------------------- */
+
+static void bc_565(u32 c, u8 out[3])
+{
+    const u32 r = (c >> 11) & 31u, g = (c >> 5) & 63u, b = c & 31u;
+    out[0] = (u8)((r << 3) | (r >> 2));
+    out[1] = (u8)((g << 2) | (g >> 4));
+    out[2] = (u8)((b << 3) | (b >> 2));
+}
+
+/* The colour half of a block into 16 R,G,B,A texels. `four` forces the
+ * four-colour mode BC2/BC3 always use; BC1 picks it from c0 > c1. */
+static void bc_color_block(const u8* b, u8 px[16][4], int four)
+{
+    const u32 c0 = (u32)b[0] | ((u32)b[1] << 8), c1 = (u32)b[2] | ((u32)b[3] << 8);
+    const u32 idx = (u32)b[4] | ((u32)b[5] << 8) | ((u32)b[6] << 16) | ((u32)b[7] << 24);
+    u8 pal[4][4];
+    bc_565(c0, pal[0]); pal[0][3] = 255;
+    bc_565(c1, pal[1]); pal[1][3] = 255;
+    if (four || c0 > c1) {
+        for (int k = 0; k < 3; k++) {
+            pal[2][k] = (u8)((2u * pal[0][k] + pal[1][k] + 1u) / 3u);
+            pal[3][k] = (u8)((pal[0][k] + 2u * pal[1][k] + 1u) / 3u);
+        }
+        pal[2][3] = pal[3][3] = 255;
+    } else {
+        for (int k = 0; k < 3; k++) pal[2][k] = (u8)((pal[0][k] + pal[1][k] + 1u) / 2u);
+        pal[2][3] = 255;
+        pal[3][0] = pal[3][1] = pal[3][2] = pal[3][3] = 0;   /* BC1 punch-through */
+    }
+    for (u32 i = 0; i < 16; i++) memcpy(px[i], pal[(idx >> (2u * i)) & 3u], 4);
+}
+
+int rsx_texture_bc_to_rgba8(void* dst, u32 dst_pitch, const u8* src, u32 src_pitch,
+                            u32 w, u32 h, rsx_texfmt fmt)
+{
+    if (!dst || !src || !w || !h) return -1;
+    if (fmt != RSX_TEXFMT_BC1 && fmt != RSX_TEXFMT_BC2 && fmt != RSX_TEXFMT_BC3) return -1;
+    const u32 block = fmt == RSX_TEXFMT_BC1 ? 8u : 16u;
+    const u32 bw = (w + 3u) / 4u, bh = (h + 3u) / 4u;
+    u8* d = (u8*)dst;
+    for (u32 by = 0; by < bh; by++) {
+        const u8* srow = src + (size_t)by * src_pitch;
+        for (u32 bx = 0; bx < bw; bx++) {
+            const u8* b = srow + (size_t)bx * block;
+            u8 px[16][4];
+            if (fmt == RSX_TEXFMT_BC1) {
+                bc_color_block(b, px, 0);
+            } else if (fmt == RSX_TEXFMT_BC2) {
+                bc_color_block(b + 8, px, 1);
+                for (u32 i = 0; i < 16; i++) {
+                    const u32 a = (b[i >> 1] >> ((i & 1u) * 4u)) & 15u;
+                    px[i][3] = (u8)(a * 17u);
+                }
+            } else {
+                bc_color_block(b + 8, px, 1);
+                const u32 a0 = b[0], a1 = b[1];
+                u8 pal[8];
+                pal[0] = (u8)a0; pal[1] = (u8)a1;
+                if (a0 > a1) {
+                    for (u32 k = 1; k < 7; k++) pal[k + 1] = (u8)(((7u - k) * a0 + k * a1 + 3u) / 7u);
+                } else {
+                    for (u32 k = 1; k < 5; k++) pal[k + 1] = (u8)(((5u - k) * a0 + k * a1 + 2u) / 5u);
+                    pal[6] = 0; pal[7] = 255;
+                }
+                unsigned long long bits = 0;
+                for (int k = 5; k >= 0; k--) bits = (bits << 8) | b[2 + k];
+                for (u32 i = 0; i < 16; i++) px[i][3] = pal[(bits >> (3u * i)) & 7u];
+            }
+            for (u32 y = 0; y < 4; y++) {
+                const u32 ty = by * 4u + y;
+                if (ty >= h) break;
+                for (u32 x = 0; x < 4; x++) {
+                    const u32 tx = bx * 4u + x;
+                    if (tx >= w) break;
+                    memcpy(d + (size_t)ty * dst_pitch + (size_t)tx * 4u, px[y * 4u + x], 4);
+                }
+            }
+        }
+    }
+    return 0;
+}
+
 void rsx_texture_component_remap(u32 control1, u32 rsx_fmt, u8 out[4])
 {
     if (!out) return;

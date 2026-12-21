@@ -173,6 +173,15 @@ void rsx_texture_decode(void* dst, u32 dst_pitch,
                         const u8* src, u32 w, u32 h,
                         const rsx_tex_layout* tl, int argb_as_rgba);
 
+/* Expand BC1/BC2/BC3 (DXT1/23/45) blocks to tightly packed R,G,B,A bytes, for
+ * hosts whose GPU cannot sample BC (Arm Mali / Immortalis, most PowerVR):
+ * `src` holds ceil(h/4) rows of ceil(w/4) blocks, `src_pitch` bytes apart, as
+ * rsx_texture_decode() leaves them; `dst` receives h rows of w texels,
+ * `dst_pitch` bytes apart. `fmt` is RSX_TEXFMT_BC1/BC2/BC3; returns 0 on
+ * success, -1 for anything else. */
+int rsx_texture_bc_to_rgba8(void* dst, u32 dst_pitch, const u8* src, u32 src_pitch,
+                            u32 w, u32 h, rsx_texfmt fmt);
+
 /* Per-final-RGBA-lane gamma flags from TEXTURE_ADDRESS bits 20..23.
  * Float/depth/non-gamma formats return zero; source signed flags take
  * precedence after the existing crossbar. No texture bytes are converted. */
